@@ -1,0 +1,1125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <link rel="icon" href="data:," />
+  <title>Drone Light Show — HD Live</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #03040c; color: #f4f4f8;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      touch-action: none; user-select: none;
+    }
+    .stage {
+      position: fixed; inset: 0; width: 100%; height: 100%;
+    }
+    canvas {
+      position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+    }
+    #bgCanvas { z-index: 1; }
+    #glCanvas { z-index: 2; }
+    #bloomCanvas { z-index: 3; pointer-events: none; mix-blend-mode: screen; opacity: 0.42; filter: blur(5px); }
+    #fgCanvas { z-index: 4; pointer-events: none; }
+
+    .hud {
+      position: fixed; left: 50%; bottom: max(18px, env(safe-area-inset-bottom, 18px));
+      transform: translateX(-50%);
+      z-index: 10;
+      display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+      padding: 8px 12px;
+      border-radius: 999px;
+      background: rgba(10, 12, 26, 0.62);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+      transition: opacity 0.35s ease, transform 0.35s ease;
+      max-width: calc(100vw - 24px);
+      overflow-x: auto;
+    }
+    .hud.hidden {
+      opacity: 0; pointer-events: none;
+      transform: translateX(-50%) translateY(12px);
+    }
+    .btn {
+      appearance: none; border: 0; outline: 0; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px 13px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.10);
+      color: #f4f4f8; font-size: 13px; font-weight: 500; white-space: nowrap;
+      transition: background 0.18s ease, transform 0.12s ease;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.20); }
+    .btn:active { transform: scale(0.95); }
+    .btn.primary {
+      background: rgba(255, 195, 165, 0.22);
+      border: 1px solid rgba(255, 195, 165, 0.35);
+      color: #ffd9c7;
+    }
+    .phase-pill {
+      font-size: 12px; color: rgba(255, 255, 255, 0.72);
+      padding: 0 8px; white-space: nowrap; font-variant-numeric: tabular-nums;
+    }
+    #loading {
+      position: fixed; inset: 0; z-index: 20;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+      background: radial-gradient(circle at center, #0e1028 0%, #03040c 75%);
+      transition: opacity 0.45s ease;
+    }
+    #loading.done { opacity: 0; pointer-events: none; }
+    .spinner {
+      width: 34px; height: 34px; border-radius: 50%;
+      border: 3px solid rgba(255, 204, 178, 0.18);
+      border-top-color: #ffccaa;
+      animation: spin 0.85s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #loading p { font-size: 14px; color: rgba(255,255,255,0.78); letter-spacing: 0.3px; }
+  </style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <canvas id="bgCanvas"></canvas>
+    <canvas id="glCanvas"></canvas>
+    <canvas id="bloomCanvas"></canvas>
+    <canvas id="fgCanvas"></canvas>
+  </div>
+
+  <div id="loading">
+    <div class="spinner"></div>
+    <p id="loadMsg">Preparing HD Drone Swarm…</p>
+  </div>
+
+  <div class="hud" id="hud">
+    <button class="btn primary" id="btnPlay" title="Play / Pause">⏸ Pause</button>
+    <button class="btn" id="btnRestart" title="Restart">↺ Restart</button>
+    <button class="btn" id="btnColor" title="Cycle Color">🎨 Warm</button>
+    <label class="btn" title="Use Your Own Photo">
+      📷 Photo
+      <input type="file" id="fileInput" accept="image/*" hidden />
+    </label>
+    <button class="btn" id="btnFS" title="Fullscreen">⛶</button>
+    <span class="phase-pill" id="phaseLabel">Launching</span>
+  </div>
+
+  <script src="./samples/portrait_data.js"></script>
+  <script>
+  (() => {
+    "use strict";
+
+    // =========================================================================
+    // Timeline & constants (matching drone_show.py)
+    // =========================================================================
+    const T_LAUNCH = 3.2;
+    const T_VORTEX_END = 6.6;
+    const T_SPHERE_START = 6.6;
+    const T_SPHERE_FORMED = 9.6;
+    const T_SPHERE_END = 13.6;
+    const T_FACE_START = 13.6;
+    const T_FACE_FORMED = 18.2;
+    const FIREWORK_START = 7.0;
+    const CAM_D = 2.3;
+    const WARM = [1.0, 0.80, 0.70];
+    const DEFAULT_PHOTO = "./samples/demo_portrait.png";
+    const TARGET_DRONES = 14000;
+
+    // Seeded PRNG (Mulberry32)
+    function makeRng(seed) {
+      let a = seed >>> 0;
+      return {
+        random() {
+          a |= 0; a = (a + 0x6D2B79F5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        },
+        uniform(lo, hi) { return lo + (hi - lo) * this.random(); },
+        normal() {
+          let u = 0, v = 0;
+          while (u === 0) u = this.random();
+          while (v === 0) v = this.random();
+          return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+        }
+      };
+    }
+
+    function sstep(x) {
+      const c = x < 0 ? 0 : (x > 1 ? 1 : x);
+      return c * c * c * (c * (c * 6 - 15) + 10);
+    }
+
+    function hsvToRgb(h, s, v) {
+      const h6 = ((h % 1) + 1) % 1 * 6;
+      const i = Math.floor(h6) % 6;
+      const f = h6 - Math.floor(h6);
+      const p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f));
+      switch (i) {
+        case 0: return [v, t, p];
+        case 1: return [q, v, p];
+        case 2: return [p, v, t];
+        case 3: return [p, q, v];
+        case 4: return [t, p, v];
+        default: return [v, p, q];
+      }
+    }
+
+    // =========================================================================
+    // Image processing: Portrait -> Hex-lattice 3D Drone Positions
+    // =========================================================================
+    const BAYER = [
+      0/16,  8/16,  2/16, 10/16,
+      12/16, 4/16, 14/16,  6/16,
+      3/16, 11/16,  1/16,  9/16,
+      15/16, 7/16, 13/16,  5/16
+    ];
+
+    function boxBlurGray(src, w, h, radius) {
+      const r = Math.max(1, Math.round(radius));
+      const tmp = new Float32Array(w * h);
+      const dst = new Float32Array(w * h);
+      const inv = 1 / (2 * r + 1);
+      // horizontal
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        let sum = src[row] * r;
+        for (let x = 0; x <= r; x++) sum += src[row + Math.min(w - 1, x)];
+        for (let x = 0; x < w; x++) {
+          tmp[row + x] = sum * inv;
+          const addX = Math.min(w - 1, x + r + 1);
+          const subX = Math.max(0, x - r);
+          sum += src[row + addX] - src[row + subX];
+        }
+      }
+      // vertical
+      for (let x = 0; x < w; x++) {
+        let sum = tmp[x] * r;
+        for (let y = 0; y <= r; y++) sum += tmp[Math.min(h - 1, y) * w + x];
+        for (let y = 0; y < h; y++) {
+          dst[y * w + x] = sum * inv;
+          const addY = Math.min(h - 1, y + r + 1);
+          const subY = Math.max(0, y - r);
+          sum += tmp[addY * w + x] - tmp[subY * w + x];
+        }
+      }
+      return dst;
+    }
+
+    function morphFilter(mask, w, h, r, isMax) {
+      const tmp = new Uint8Array(w * h);
+      const out = new Uint8Array(w * h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let v = isMax ? 0 : 255;
+          for (let dx = -r; dx <= r; dx++) {
+            const nx = Math.max(0, Math.min(w - 1, x + dx));
+            const pv = mask[y * w + nx];
+            v = isMax ? Math.max(v, pv) : Math.min(v, pv);
+          }
+          tmp[y * w + x] = v;
+        }
+      }
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let v = isMax ? 0 : 255;
+          for (let dy = -r; dy <= r; dy++) {
+            const ny = Math.max(0, Math.min(h - 1, y + dy));
+            const pv = tmp[ny * w + x];
+            v = isMax ? Math.max(v, pv) : Math.min(v, pv);
+          }
+          out[y * w + x] = v;
+        }
+      }
+      return out;
+    }
+
+    function computeBackgroundMask(img, origW, origH) {
+      const scale = Math.min(1, 320 / Math.max(origW, origH));
+      const w = Math.max(8, Math.round(origW * scale));
+      const h = Math.max(8, Math.round(origH * scale));
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.filter = "blur(1.5px)";
+      ctx.drawImage(img, 0, 0, w, h);
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      const bg = new Uint8Array(w * h);
+      const seeds = [];
+      for (let k = 0; k <= 8; k++) {
+        const f = k / 8;
+        seeds.push([Math.round(f * (w - 1)), 0]);
+        seeds.push([Math.round(f * (w - 1)), h - 1]);
+        seeds.push([0, Math.round(f * (h - 1))]);
+        seeds.push([w - 1, Math.round(f * (h - 1))]);
+      }
+
+      const stack = new Int32Array(w * h);
+      const thresh = 32;
+      for (const [sx, sy] of seeds) {
+        const sIdx = sy * w + sx;
+        if (bg[sIdx]) continue;
+        const r0 = data[sIdx * 4], g0 = data[sIdx * 4 + 1], b0 = data[sIdx * 4 + 2];
+        let sp = 0;
+        stack[sp++] = sIdx;
+        bg[sIdx] = 1;
+        while (sp > 0) {
+          const idx = stack[--sp];
+          const x = idx % w, y = (idx / w) | 0;
+          const neighbors = [
+            x > 0 ? idx - 1 : -1,
+            x < w - 1 ? idx + 1 : -1,
+            y > 0 ? idx - w : -1,
+            y < h - 1 ? idx + w : -1
+          ];
+          for (let n = 0; n < 4; n++) {
+            const ni = neighbors[n];
+            if (ni < 0 || bg[ni]) continue;
+            const nx = ni % w, ny = (ni / w) | 0;
+            const cx = (nx / w - 0.5) / 0.30;
+            const cy = (ny / h - 0.44) / 0.34;
+            if (cx * cx + cy * cy <= 1.0) continue; // never eat into central face/eyes
+            const p = ni * 4;
+            if (Math.abs(data[p] - r0) <= thresh &&
+                Math.abs(data[p + 1] - g0) <= thresh &&
+                Math.abs(data[p + 2] - b0) <= thresh) {
+              bg[ni] = 1;
+              stack[sp++] = ni;
+            }
+          }
+        }
+      }
+
+      let fg = new Uint8Array(w * h);
+      for (let i = 0; i < fg.length; i++) fg[i] = bg[i] ? 0 : 255;
+      // Close holes & remove specks
+      fg = morphFilter(fg, w, h, 3, true);
+      fg = morphFilter(fg, w, h, 3, false);
+      fg = morphFilter(fg, w, h, 1, false);
+      fg = morphFilter(fg, w, h, 1, true);
+      return { mask: fg, w, h };
+    }
+
+    function percentile(arr, p) {
+      const sorted = Float32Array.from(arr).sort();
+      const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((p / 100) * (sorted.length - 1))));
+      return sorted[idx];
+    }
+
+    function buildPortrait(img, targetN = TARGET_DRONES) {
+      const maxDim = 900;
+      const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height));
+      const fullW = Math.round((img.naturalWidth || img.width) * scale);
+      const fullH = Math.round((img.naturalHeight || img.height) * scale);
+
+      const smallMask = computeBackgroundMask(img, fullW, fullH);
+      // Upscale mask & find bbox
+      const mc = document.createElement("canvas");
+      mc.width = smallMask.w; mc.height = smallMask.h;
+      const mctx = mc.getContext("2d");
+      const mImg = mctx.createImageData(smallMask.w, smallMask.h);
+      for (let i = 0; i < smallMask.mask.length; i++) {
+        const v = smallMask.mask[i];
+        mImg.data[i * 4] = v; mImg.data[i * 4 + 1] = v; mImg.data[i * 4 + 2] = v; mImg.data[i * 4 + 3] = 255;
+      }
+      mctx.putImageData(mImg, 0, 0);
+
+      const fc = document.createElement("canvas");
+      fc.width = fullW; fc.height = fullH;
+      const fctx = fc.getContext("2d");
+      fctx.drawImage(mc, 0, 0, fullW, fullH);
+      const upMaskData = fctx.getImageData(0, 0, fullW, fullH).data;
+
+      let fgCount = 0;
+      let minX = fullW, minY = fullH, maxX = 0, maxY = 0;
+      for (let y = 0; y < fullH; y++) {
+        for (let x = 0; x < fullW; x++) {
+          if (upMaskData[(y * fullW + x) * 4] > 127) {
+            fgCount++;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      const frac = fgCount / (fullW * fullH);
+      const useMask = frac >= 0.08 && frac <= 0.97;
+
+      let cropX = 0, cropY = 0, w = fullW, h = fullH;
+      if (useMask) {
+        const pad = Math.round(0.03 * Math.max(fullW, fullH));
+        cropX = Math.max(0, minX - pad);
+        cropY = Math.max(0, minY - pad);
+        const rx = Math.min(fullW, maxX + 1 + pad);
+        const ry = Math.min(fullH, maxY + 1 + pad);
+        w = Math.max(16, rx - cropX);
+        h = Math.max(16, ry - cropY);
+      }
+
+      const ic = document.createElement("canvas");
+      ic.width = w; ic.height = h;
+      const ictx = ic.getContext("2d");
+      ictx.drawImage(img,
+        (cropX / fullW) * (img.naturalWidth || img.width),
+        (cropY / fullH) * (img.naturalHeight || img.height),
+        (w / fullW) * (img.naturalWidth || img.width),
+        (h / fullH) * (img.naturalHeight || img.height),
+        0, 0, w, h
+      );
+      const rgbData = ictx.getImageData(0, 0, w, h).data;
+
+      const lum = new Float32Array(w * h);
+      const mask = new Uint8Array(w * h);
+      const maskedLums = [];
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          const p = i * 4;
+          const l = (0.299 * rgbData[p] + 0.587 * rgbData[p + 1] + 0.114 * rgbData[p + 2]) / 255;
+          lum[i] = l;
+          const nx = (x - w / 2) / (w / 2);
+          const ny = (y - h / 2) / (h / 2);
+          const inOval = (nx * nx + ny * ny) <= 1.05;
+          let inside = false;
+          if (useMask) {
+            const ox = cropX + x, oy = cropY + y;
+            inside = (upMaskData[(oy * fullW + ox) * 4] > 127) && inOval;
+          } else {
+            inside = inOval;
+          }
+          mask[i] = inside ? 1 : 0;
+          if (inside) maskedLums.push(l);
+        }
+      }
+
+      const lo = percentile(maskedLums, 2);
+      const hi = percentile(maskedLums, 98);
+      const span = Math.max(hi - lo, 1e-3);
+      const tone = new Float32Array(w * h);
+      for (let i = 0; i < w * h; i++) {
+        const v = (lum[i] - lo) / span;
+        tone[i] = v < 0 ? 0 : (v > 1 ? 1 : v);
+      }
+
+      const blurFine = boxBlurGray(tone, w, h, Math.max(2, Math.max(w, h) / 140));
+      const maskedTones = [];
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          const v = tone[i] + 1.25 * (tone[i] - blurFine[i]);
+          tone[i] = v < 0 ? 0 : (v > 1 ? 1 : v);
+          if (mask[i]) maskedTones.push(tone[i]);
+        }
+      }
+      const thr = percentile(maskedTones, 14);
+
+      function keepFor(s) {
+        const dy = s * 0.8660254;
+        const nj = Math.floor(h / dy) + 1;
+        const ni = Math.floor(w / s) + 2;
+        const xs = [], ys = [], tvs = [], cols = [];
+        for (let j = 0; j < nj; j++) {
+          const Y = j * dy;
+          if (Y >= h - 1) continue;
+          const yi = Y | 0;
+          const xOff = (j & 1) ? s * 0.5 : 0;
+          for (let i = 0; i < ni; i++) {
+            const X = i * s + xOff;
+            if (X >= w - 1) continue;
+            const xi = X | 0;
+            const idx = yi * w + xi;
+            if (!mask[idx]) continue;
+            const tv = tone[idx];
+            const dither = (BAYER[((j & 3) << 2) | (i & 3)] - 0.5) * 0.35;
+            if (tv + dither > thr) {
+              xs.push(X);
+              ys.push(Y);
+              tvs.push(tv);
+              const p = idx * 4;
+              cols.push([rgbData[p] / 255, rgbData[p + 1] / 255, rgbData[p + 2] / 255]);
+            }
+          }
+        }
+        return { xs, ys, tvs, cols };
+      }
+
+      let loS = 1.0, hiS = Math.max(w, h);
+      for (let iter = 0; iter < 28; iter++) {
+        const mid = (loS + hiS) * 0.5;
+        if (keepFor(mid).xs.length > targetN) loS = mid;
+        else hiS = mid;
+      }
+      const res = keepFor(hiS);
+      const N = res.xs.length;
+
+      const PH = 1.18;
+      const sc = Math.min(PH / h, 0.90 / w);
+      const xArr = new Float32Array(N);
+      const yArr = new Float32Array(N);
+      let minPx = 1e9, maxPx = -1e9, minPy = 1e9, maxPy = -1e9;
+      for (let i = 0; i < N; i++) {
+        const px = (res.xs[i] - w / 2) * sc;
+        const py = -(res.ys[i] - h / 2) * sc;
+        xArr[i] = px; yArr[i] = py;
+        if (px < minPx) minPx = px; if (px > maxPx) maxPx = px;
+        if (py < minPy) minPy = py; if (py > maxPy) maxPy = py;
+      }
+      const cx = (maxPx + minPx) * 0.5, cy = (maxPy + minPy) * 0.5;
+      let maxAbsX = 1e-3, maxAbsY = 1e-3;
+      for (let i = 0; i < N; i++) {
+        xArr[i] -= cx;
+        yArr[i] = yArr[i] - cy + 0.03;
+        if (Math.abs(xArr[i]) > maxAbsX) maxAbsX = Math.abs(xArr[i]);
+        if (Math.abs(yArr[i]) > maxAbsY) maxAbsY = Math.abs(yArr[i]);
+      }
+
+      const pts = [];
+      for (let i = 0; i < N; i++) {
+        const rx = xArr[i] / maxAbsX;
+        const ry = yArr[i] / maxAbsY;
+        const rad = Math.max(0, 1 - 0.55 * rx * rx - 0.35 * ry * ry);
+        const z = -(0.11 * Math.sqrt(rad) + 0.035 * res.tvs[i]);
+        const c = res.cols[i];
+        const mx = Math.max(c[0], c[1], c[2], 0.35);
+        const pc = [
+          0.65 * (c[0] / mx) + 0.35 * WARM[0],
+          0.65 * (c[1] / mx) + 0.35 * WARM[1],
+          0.65 * (c[2] / mx) + 0.35 * WARM[2]
+        ];
+        pts.push({
+          x: xArr[i], y: yArr[i], z,
+          photoCol: pc,
+          bri: 0.45 + 0.55 * Math.min(1, Math.max(0, res.tvs[i]))
+        });
+      }
+      return pts;
+    }
+
+    // =========================================================================
+    // Show State & Simulation
+    // =========================================================================
+    const bgCanvas = document.getElementById("bgCanvas");
+    const glCanvas = document.getElementById("glCanvas");
+    const bloomCanvas = document.getElementById("bloomCanvas");
+    const fgCanvas = document.getElementById("fgCanvas");
+    const bgCtx = bgCanvas.getContext("2d");
+    const bloomCtx = bloomCanvas.getContext("2d");
+    const fgCtx = fgCanvas.getContext("2d");
+
+    const gl = glCanvas.getContext("webgl", { alpha: true, premultipliedAlpha: false, antialias: true, preserveDrawingBuffer: true });
+
+    // WebGL Shader for crisp HD glowing drone & firework point sprites
+    const vsSource = `
+      attribute vec2 a_pos;
+      attribute float a_size;
+      attribute vec4 a_col;
+      varying vec4 v_col;
+      uniform vec2 u_res;
+      void main() {
+        vec2 clip = (a_pos / u_res) * 2.0 - 1.0;
+        gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+        gl_PointSize = a_size;
+        v_col = a_col;
+      }
+    `;
+    const fsSource = `
+      precision mediump float;
+      varying vec4 v_col;
+      void main() {
+        vec2 d = gl_PointCoord - vec2(0.5);
+        float r2 = dot(d, d) * 4.0;
+        if (r2 > 1.0) discard;
+        // Bright hot core + soft HD halo
+        float core = exp(-r2 * 2.8);
+        float halo = exp(-r2 * 0.85) * 0.55;
+        float alpha = clamp(core + halo, 0.0, 1.0) * v_col.a;
+        gl_FragColor = vec4(v_col.rgb * (core * 1.25 + halo * 0.95), alpha);
+      }
+    `;
+
+    function compileShader(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    }
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSource));
+    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSource));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const locPos = gl.getAttribLocation(prog, "a_pos");
+    const locSize = gl.getAttribLocation(prog, "a_size");
+    const locCol = gl.getAttribLocation(prog, "a_col");
+    const locRes = gl.getUniformLocation(prog, "u_res");
+
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.enableVertexAttribArray(locPos);
+    gl.enableVertexAttribArray(locSize);
+    gl.enableVertexAttribArray(locCol);
+    // Stride: 7 floats (x, y, size, r, g, b, a) = 28 bytes
+    gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 28, 0);
+    gl.vertexAttribPointer(locSize, 1, gl.FLOAT, false, 28, 8);
+    gl.vertexAttribPointer(locCol, 4, gl.FLOAT, false, 28, 12);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE); // Additive glow!
+
+    let W = 0, H = 0, DPR = 1, U = 0;
+    let stars = [];
+
+    function resize() {
+      DPR = Math.min(window.devicePixelRatio || 1, 2.5);
+      W = Math.round(window.innerWidth * DPR);
+      H = Math.round(window.innerHeight * DPR);
+      U = H > W ? W * 0.96 : Math.min(W, H * 9 / 16);
+
+      bgCanvas.width = glCanvas.width = fgCanvas.width = W;
+      bgCanvas.height = glCanvas.height = fgCanvas.height = H;
+      bloomCanvas.width = Math.max(64, Math.round(W / 4));
+      bloomCanvas.height = Math.max(64, Math.round(H / 4));
+      gl.viewport(0, 0, W, H);
+      gl.uniform2f(locRes, W, H);
+
+      buildBackgroundAndSkyline();
+    }
+
+    function buildBackgroundAndSkyline() {
+      // Night sky gradient + subtle vignette
+      const grad = bgCtx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0.0, "#03040c");
+      grad.addColorStop(0.6, "#080718");
+      grad.addColorStop(1.0, "#220e3a");
+      bgCtx.fillStyle = grad;
+      bgCtx.fillRect(0, 0, W, H);
+
+      const vig = bgCtx.createRadialGradient(W * 0.5, H * 0.5, Math.min(W, H) * 0.25, W * 0.5, H * 0.5, Math.max(W, H) * 0.78);
+      vig.addColorStop(0, "rgba(0,0,0,0)");
+      vig.addColorStop(1, "rgba(0,0,0,0.42)");
+      bgCtx.fillStyle = vig;
+      bgCtx.fillRect(0, 0, W, H);
+
+      // Stars
+      const rng = makeRng(42);
+      const nStars = Math.floor((W * H) / (5200 * DPR * DPR));
+      stars = [];
+      for (let i = 0; i < nStars; i++) {
+        stars.push({
+          x: rng.uniform(2, W - 2),
+          y: rng.uniform(2, H * 0.78),
+          b: rng.uniform(0.18, 0.65),
+          phase: rng.uniform(0, 6.28),
+          r: rng.uniform(0.7, 1.5) * DPR
+        });
+      }
+
+      // City skyline (foreground overlay)
+      fgCtx.clearRect(0, 0, W, H);
+      const base = Math.round(H * 0.965);
+      let x = 0;
+      const winSize = Math.max(1.5, Math.round(W / 380));
+      while (x < W) {
+        const bw = Math.round(rng.uniform(0.035, 0.085) * W);
+        const bh = Math.round(rng.uniform(0.014, 0.058) * H);
+        fgCtx.fillStyle = "#020206";
+        fgCtx.fillRect(x, base - bh, bw, H - base + bh);
+        const stepY = Math.max(6 * DPR, Math.round(H * 0.008));
+        const stepX = Math.max(6 * DPR, Math.round(W * 0.012));
+        for (let wy = base - bh + 6 * DPR; wy < base - 4 * DPR; wy += stepY) {
+          for (let wx = x + 4 * DPR; wx < x + bw - 4 * DPR; wx += stepX) {
+            if (rng.random() < 0.13) {
+              fgCtx.fillStyle = "rgba(255, 200, 120, 0.78)";
+              fgCtx.fillRect(wx, wy, winSize, winSize);
+            }
+          }
+        }
+        x += bw + Math.round(rng.uniform(0, 0.008) * W);
+      }
+      fgCtx.fillStyle = "#020206";
+      fgCtx.fillRect(0, base + Math.round(H * 0.012), W, H);
+    }
+
+    // Fireworks
+    const FW_PALETTE = [
+      [1.0, 0.35, 0.63], [1.0, 0.82, 0.31], [0.35, 1.0, 0.63],
+      [0.31, 0.78, 1.0], [0.75, 0.43, 1.0], [1.0, 0.55, 0.24]
+    ];
+    let fwParticles = [];
+    let fwNextT = FIREWORK_START;
+    const fwRng = makeRng(8);
+
+    function resetFireworks() {
+      fwParticles = [];
+      fwNextT = FIREWORK_START;
+    }
+
+    function spawnBurst(cx, cy) {
+      const r = fwRng;
+      const kinds = ["peony", "ring", "willow", "peony"];
+      const kind = kinds[Math.floor(r.random() * kinds.length)];
+      const col = FW_PALETTE[Math.floor(r.random() * FW_PALETTE.length)];
+      const s0 = U * r.uniform(0.17, 0.26);
+      if (kind === "ring") {
+        const n = 110, tilt = r.uniform(0.35, 1.0);
+        for (let i = 0; i < n; i++) {
+          const a = (i / n) * Math.PI * 2;
+          fwParticles.push({
+            x: cx, y: cy, vx: Math.cos(a) * s0, vy: Math.sin(a) * s0 * tilt,
+            life: 1.5, maxLife: 1.5, g: U * 0.05, r: col[0], gr: col[1], b: col[2]
+          });
+        }
+      } else if (kind === "willow") {
+        const n = 170;
+        for (let i = 0; i < n; i++) {
+          const a = r.uniform(0, Math.PI * 2), sp = s0 * r.uniform(0.3, 1.0);
+          const life = r.uniform(2.2, 3.4);
+          fwParticles.push({
+            x: cx, y: cy, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+            life, maxLife: life, g: U * 0.16, r: 1.0, gr: 0.78, b: 0.35
+          });
+        }
+      } else {
+        const n = 220;
+        for (let i = 0; i < n; i++) {
+          const a = r.uniform(0, Math.PI * 2), sp = s0 * r.uniform(0.82, 1.0);
+          const life = r.uniform(1.4, 2.1);
+          const white = r.random() < 0.25;
+          fwParticles.push({
+            x: cx, y: cy, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+            life, maxLife: life, g: U * 0.07,
+            r: white ? 1 : col[0], gr: white ? 1 : col[1], b: white ? 1 : col[2]
+          });
+        }
+      }
+    }
+
+    function updateFireworks(t, dt) {
+      while (t >= fwNextT) {
+        const zone = fwRng.random();
+        const fx = zone < 0.38 ? fwRng.uniform(0.08, 0.30) : (zone < 0.76 ? fwRng.uniform(0.70, 0.92) : fwRng.uniform(0.30, 0.70));
+        const fy = (fx > 0.30 && fx < 0.70) ? fwRng.uniform(0.07, 0.20) : fwRng.uniform(0.08, 0.42);
+        spawnBurst(fx * W, fy * H);
+        fwNextT += t < T_FACE_FORMED ? fwRng.uniform(0.7, 1.7) : fwRng.uniform(0.9, 1.9);
+      }
+      if (dt > 0 && fwParticles.length) {
+        const drag = Math.exp(-1.7 * dt);
+        const kept = [];
+        for (let i = 0; i < fwParticles.length; i++) {
+          const p = fwParticles[i];
+          p.vx *= drag;
+          p.vy = p.vy * drag + p.g * dt;
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.life -= dt;
+          if (p.life > 0) kept.push(p);
+        }
+        fwParticles = kept;
+      }
+    }
+
+    // =========================================================================
+    // Drone Swarm Setup
+    // =========================================================================
+    let N = 0;
+    let facePos, faceColPhoto, faceBri, sphPos, groundPos;
+    let vR, vTh, vY, phaseArr;
+    let delayLaunch, delaySphere, delayFace;
+    let arcLaunch, arcSphere, arcFace, swarmCol;
+    let vertexBufferData = new Float32Array(0);
+    let colorMode = "warm"; // "warm" | "photo" | "white"
+
+    function initSwarmFromImage(img) {
+      const rawPts = buildPortrait(img, TARGET_DRONES);
+      N = rawPts.length;
+      const rng = makeRng(7);
+
+      // Band-sort portrait
+      let minY = 1e9, maxY = -1e9;
+      for (let i = 0; i < N; i++) {
+        if (rawPts[i].y < minY) minY = rawPts[i].y;
+        if (rawPts[i].y > maxY) maxY = rawPts[i].y;
+      }
+      const nb = Math.max(20, Math.floor(Math.sqrt(N) * 0.8));
+      const ySpan = (maxY - minY) + 1e-6;
+      const faceIdx = Array.from({ length: N }, (_, i) => i);
+      faceIdx.sort((a, b) => {
+        const ba = Math.floor((maxY - rawPts[a].y) / ySpan * (nb - 1e-3));
+        const bb = Math.floor((maxY - rawPts[b].y) / ySpan * (nb - 1e-3));
+        return ba !== bb ? ba - bb : rawPts[a].x - rawPts[b].x;
+      });
+
+      facePos = new Float32Array(N * 3);
+      faceColPhoto = new Float32Array(N * 3);
+      faceBri = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        const p = rawPts[faceIdx[i]];
+        facePos[i * 3] = p.x; facePos[i * 3 + 1] = p.y; facePos[i * 3 + 2] = p.z;
+        faceColPhoto[i * 3] = p.photoCol[0]; faceColPhoto[i * 3 + 1] = p.photoCol[1]; faceColPhoto[i * 3 + 2] = p.photoCol[2];
+        faceBri[i] = p.bri;
+      }
+
+      // Fibonacci sphere band-sorted
+      const sphRaw = [];
+      const golden = Math.PI * (1 + Math.sqrt(5));
+      for (let i = 0; i < N; i++) {
+        const ii = i + 0.5;
+        const phi = Math.acos(1 - 2 * ii / N);
+        const th = golden * ii;
+        const x = Math.sin(phi) * Math.cos(th);
+        const y = Math.cos(phi);
+        const z = Math.sin(phi) * Math.sin(th);
+        sphRaw.push({ x, y, z, band: Math.floor((1 - y) * 0.5 * (nb - 1e-3)), az: Math.atan2(x, z) });
+      }
+      sphRaw.sort((a, b) => a.band !== b.band ? a.band - b.band : a.az - b.az);
+      sphPos = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        sphPos[i * 3] = sphRaw[i].x; sphPos[i * 3 + 1] = sphRaw[i].y; sphPos[i * 3 + 2] = sphRaw[i].z;
+      }
+
+      groundPos = new Float32Array(N * 3);
+      vR = new Float32Array(N);
+      vTh = new Float32Array(N);
+      vY = new Float32Array(N);
+      phaseArr = new Float32Array(N);
+      delayLaunch = new Float32Array(N);
+      delaySphere = new Float32Array(N);
+      delayFace = new Float32Array(N);
+      arcLaunch = new Float32Array(N * 3);
+      arcSphere = new Float32Array(N * 3);
+      arcFace = new Float32Array(N * 3);
+      swarmCol = new Float32Array(N * 3);
+
+      for (let i = 0; i < N; i++) {
+        groundPos[i * 3] = rng.uniform(-0.5, 0.5);
+        groundPos[i * 3 + 1] = -0.80 + rng.uniform(0, 0.02);
+        groundPos[i * 3 + 2] = rng.uniform(-0.25, 0.5);
+
+        let dx = rng.normal(), dy = rng.normal(), dz = rng.normal();
+        const dn = Math.hypot(dx, dy, dz) || 1;
+        const sc = Math.pow(rng.random(), 1 / 3);
+        const vx = (dx / dn) * sc * 0.52;
+        const vy = (dy / dn) * sc * 0.50;
+        const vz = (dz / dn) * sc * 0.36;
+        vR[i] = Math.hypot(vx, vz);
+        vTh[i] = Math.atan2(vz, vx);
+        vY[i] = vy;
+        phaseArr[i] = rng.uniform(0, Math.PI * 2);
+
+        delayLaunch[i] = rng.random();
+        delaySphere[i] = rng.random();
+        const ynorm = (maxY - facePos[i * 3 + 1]) / ySpan;
+        delayFace[i] = 0.72 * ynorm + 0.28 * rng.random();
+
+        arcLaunch[i * 3] = rng.normal() * 0.05; arcLaunch[i * 3 + 1] = rng.normal() * 0.05; arcLaunch[i * 3 + 2] = rng.normal() * 0.05;
+        arcSphere[i * 3] = rng.normal() * 0.18; arcSphere[i * 3 + 1] = rng.normal() * 0.18; arcSphere[i * 3 + 2] = rng.normal() * 0.18;
+        arcFace[i * 3] = rng.normal() * 0.22; arcFace[i * 3 + 1] = rng.normal() * 0.22; arcFace[i * 3 + 2] = rng.normal() * 0.22;
+
+        if (rng.random() < 0.4) {
+          swarmCol[i * 3] = 0.80; swarmCol[i * 3 + 1] = 0.90; swarmCol[i * 3 + 2] = 1.0;
+        } else {
+          const [r, g, b] = hsvToRgb(rng.random(), 0.38, 1.0);
+          swarmCol[i * 3] = r; swarmCol[i * 3 + 1] = g; swarmCol[i * 3 + 2] = b;
+        }
+      }
+      vertexBufferData = new Float32Array((N + 4000) * 7);
+    }
+
+    // =========================================================================
+    // Main Render Loop
+    // =========================================================================
+    let t = 0, lastTs = 0, paused = false;
+    const phaseLabel = document.getElementById("phaseLabel");
+
+    function updatePhaseLabel(time) {
+      if (time < T_LAUNCH) phaseLabel.textContent = "Launching";
+      else if (time < T_SPHERE_START) phaseLabel.textContent = "Vortex";
+      else if (time < T_SPHERE_FORMED) phaseLabel.textContent = "Forming Sphere";
+      else if (time < T_FACE_START) phaseLabel.textContent = "Sphere";
+      else if (time < T_FACE_FORMED) phaseLabel.textContent = "Morphing";
+      else phaseLabel.textContent = "Portrait";
+    }
+
+    function frame(ts) {
+      requestAnimationFrame(frame);
+      if (!N) return;
+      const dt = lastTs ? Math.min((ts - lastTs) / 1000, 0.05) : 0.016;
+      lastTs = ts;
+      if (!paused) t += dt;
+      updatePhaseLabel(t);
+
+      // Update twinkling stars on bgCanvas? Fast enough to draw on GL as subtle points!
+      updateFireworks(t, paused ? 0 : dt);
+
+      const sway = sstep((t - T_FACE_START - 1.5) / 4.0);
+      const yaw = 0.17 * Math.sin(0.55 * (t - T_FACE_START)) * sway + 0.05 * Math.sin(0.4 * t);
+      const pitch = 0.04 * Math.sin(0.43 * t) * sway;
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+
+      const ww = sstep((t - 7.5) / 2.5);
+      const tw = sstep((t - T_FACE_START - 1.0) / (T_FACE_FORMED - T_FACE_START));
+      const launchFade = Math.min(1, Math.max(0, t / 0.6));
+      const wy = 0.75 - ((t - T_FACE_FORMED) % 5.5) * 0.42;
+
+      const cxOff = 0.12 * Math.sin(0.5 * t);
+      const cyOff = 0.06 * Math.sin(0.37 * t) + 0.02;
+      const R = 0.355 * (1 + 0.012 * Math.sin(2.2 * t));
+      const sa = 0.75 * t, tl = 0.32;
+      const csa = Math.cos(sa), ssa = Math.sin(sa), ctl = Math.cos(tl), stl = Math.sin(tl);
+
+      const baseSize = Math.max(3.6, (U / 720) * 5.2);
+      let vIdx = 0;
+
+      // Stars
+      for (let i = 0; i < stars.length; i++) {
+        const st = stars[i];
+        const sb = (0.55 + 0.45 * Math.sin(t * 2.0 + st.phase)) * st.b;
+        vertexBufferData[vIdx++] = st.x;
+        vertexBufferData[vIdx++] = st.y;
+        vertexBufferData[vIdx++] = st.r * 3.0;
+        vertexBufferData[vIdx++] = sb;
+        vertexBufferData[vIdx++] = sb;
+        vertexBufferData[vIdx++] = sb * 1.1;
+        vertexBufferData[vIdx++] = 0.85;
+      }
+
+      // Drones
+      for (let i = 0; i < N; i++) {
+        const i3 = i * 3;
+        let px, py, pz;
+
+        const computeVortex = () => {
+          const om = 0.55 / (0.22 + vR[i]);
+          const th = vTh[i] + om * t;
+          return [
+            vR[i] * Math.cos(th) + cxOff,
+            vY[i] + 0.04 * Math.sin(1.7 * t + phaseArr[i]) + cyOff,
+            vR[i] * Math.sin(th)
+          ];
+        };
+
+        const computeSphere = () => {
+          const sx0 = sphPos[i3], sy0 = sphPos[i3 + 1], sz0 = sphPos[i3 + 2];
+          const x1 = sx0 * csa + sz0 * ssa;
+          const z1 = -sx0 * ssa + sz0 * csa;
+          const y2 = sy0 * ctl - z1 * stl;
+          const z2 = sy0 * stl + z1 * ctl;
+          return [x1 * R, y2 * R + 0.03, z2 * R];
+        };
+
+        if (t < T_LAUNCH) {
+          const [vx, vy, vz] = computeVortex();
+          const e = sstep(((t / T_LAUNCH) - delayLaunch[i] * 0.7) / 0.3);
+          const arc = Math.sin(Math.PI * e);
+          px = groundPos[i3] + (vx - groundPos[i3]) * e + arcLaunch[i3] * arc;
+          py = groundPos[i3 + 1] + (vy - groundPos[i3 + 1]) * e + arcLaunch[i3 + 1] * arc;
+          pz = groundPos[i3 + 2] + (vz - groundPos[i3 + 2]) * e + arcLaunch[i3 + 2] * arc;
+        } else if (t < T_SPHERE_START) {
+          [px, py, pz] = computeVortex();
+        } else if (t < T_SPHERE_FORMED) {
+          const [vx, vy, vz] = computeVortex();
+          const [sx1, sy1, sz1] = computeSphere();
+          const u = (t - T_SPHERE_START) / (T_SPHERE_FORMED - T_SPHERE_START);
+          const e = sstep((u - delaySphere[i] * 0.6) / 0.4);
+          const arc = Math.sin(Math.PI * e);
+          px = vx + (sx1 - vx) * e + arcSphere[i3] * arc;
+          py = vy + (sy1 - vy) * e + arcSphere[i3 + 1] * arc;
+          pz = vz + (sz1 - vz) * e + arcSphere[i3 + 2] * arc;
+        } else if (t < T_FACE_START) {
+          [px, py, pz] = computeSphere();
+        } else if (t < T_FACE_FORMED) {
+          const [sx1, sy1, sz1] = computeSphere();
+          const u = (t - T_FACE_START) / (T_FACE_FORMED - T_FACE_START);
+          const e = sstep((u - delayFace[i] * 0.65) / 0.35);
+          const arc = Math.sin(Math.PI * e);
+          px = sx1 + (facePos[i3] - sx1) * e + arcFace[i3] * arc;
+          py = sy1 + (facePos[i3 + 1] - sy1) * e + arcFace[i3 + 1] * arc;
+          pz = sz1 + (facePos[i3 + 2] - sz1) * e + arcFace[i3 + 2] * arc;
+        } else {
+          px = facePos[i3] + 0.0015 * Math.sin(2 * t + phaseArr[i]);
+          py = facePos[i3 + 1] + 0.0015 * Math.cos(2.3 * t + phaseArr[i] * 2);
+          pz = facePos[i3 + 2];
+        }
+
+        // Camera rotation + perspective
+        const rx = px * cy + pz * sy;
+        const rz0 = -px * sy + pz * cy;
+        const ry = py * cp - rz0 * sp;
+        const rz = py * sp + rz0 * cp;
+        const k = CAM_D / (CAM_D + rz);
+
+        const screenX = W * 0.5 + rx * k * U;
+        const screenY = H * 0.47 - ry * k * U;
+
+        // Target face color
+        let fr = WARM[0], fg = WARM[1], fb = WARM[2];
+        if (colorMode === "photo") {
+          fr = faceColPhoto[i3]; fg = faceColPhoto[i3 + 1]; fb = faceColPhoto[i3 + 2];
+        } else if (colorMode === "white") {
+          fr = 1.0; fg = 0.97; fb = 0.92;
+        }
+
+        const swR = swarmCol[i3] + (WARM[0] - swarmCol[i3]) * ww;
+        const swG = swarmCol[i3 + 1] + (WARM[1] - swarmCol[i3 + 1]) * ww;
+        const swB = swarmCol[i3 + 2] + (WARM[2] - swarmCol[i3 + 2]) * ww;
+
+        const r = swR + (fr - swR) * tw;
+        const g = swG + (fg - swG) * tw;
+        const b = swB + (fb - swB) * tw;
+
+        let bri = 1.0 + (faceBri[i] - 1.0) * tw;
+        bri *= (0.86 + 0.14 * Math.sin(t * 6.0 + phaseArr[i] * 3));
+        const depthDim = Math.min(1, Math.max(0, (rz + 0.4) / 0.8));
+        bri *= (1.0 - 0.40 * depthDim);
+        if (t > T_FACE_FORMED) {
+          const dy = (py - wy) / 0.09;
+          bri *= (1.0 + 0.32 * Math.exp(-dy * dy));
+        }
+
+        const alpha = Math.min(1.0, bri * launchFade);
+        vertexBufferData[vIdx++] = screenX;
+        vertexBufferData[vIdx++] = screenY;
+        vertexBufferData[vIdx++] = baseSize * k;
+        vertexBufferData[vIdx++] = r * bri;
+        vertexBufferData[vIdx++] = g * bri;
+        vertexBufferData[vIdx++] = b * bri;
+        vertexBufferData[vIdx++] = alpha;
+      }
+
+      // Fireworks
+      for (let i = 0; i < fwParticles.length; i++) {
+        if (vIdx + 7 >= vertexBufferData.length) break;
+        const p = fwParticles[i];
+        const f = Math.pow(Math.max(0, Math.min(1, p.life / p.maxLife)), 0.6) * (0.75 + 0.25 * Math.random());
+        vertexBufferData[vIdx++] = p.x;
+        vertexBufferData[vIdx++] = p.y;
+        vertexBufferData[vIdx++] = baseSize * 1.15;
+        vertexBufferData[vIdx++] = p.r * f;
+        vertexBufferData[vIdx++] = p.gr * f;
+        vertexBufferData[vIdx++] = p.b * f;
+        vertexBufferData[vIdx++] = f;
+      }
+
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.bufferData(gl.ARRAY_BUFFER, vertexBufferData.subarray(0, vIdx), gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.POINTS, 0, vIdx / 7);
+
+      // Fast 1/4-res bloom pass
+      bloomCtx.clearRect(0, 0, bloomCanvas.width, bloomCanvas.height);
+      bloomCtx.drawImage(glCanvas, 0, 0, bloomCanvas.width, bloomCanvas.height);
+    }
+
+    // =========================================================================
+    // UI & Photo Loading
+    // =========================================================================
+    const loadingEl = document.getElementById("loading");
+    const loadMsg = document.getElementById("loadMsg");
+    const hud = document.getElementById("hud");
+    const btnPlay = document.getElementById("btnPlay");
+    const btnRestart = document.getElementById("btnRestart");
+    const btnColor = document.getElementById("btnColor");
+    const btnFS = document.getElementById("btnFS");
+    const fileInput = document.getElementById("fileInput");
+
+    let hudTimer = null;
+    function showHud() {
+      hud.classList.remove("hidden");
+      clearTimeout(hudTimer);
+      hudTimer = setTimeout(() => hud.classList.add("hidden"), 3500);
+    }
+    window.addEventListener("pointerdown", showHud);
+    window.addEventListener("pointermove", showHud);
+    showHud();
+
+    btnPlay.addEventListener("click", (e) => {
+      e.stopPropagation();
+      paused = !paused;
+      btnPlay.textContent = paused ? "▶ Play" : "⏸ Pause";
+    });
+
+    btnRestart.addEventListener("click", (e) => {
+      e.stopPropagation();
+      t = 0;
+      resetFireworks();
+      paused = false;
+      btnPlay.textContent = "⏸ Pause";
+    });
+
+    const modes = ["warm", "photo", "white"];
+    const modeLabels = { warm: "🎨 Warm", photo: "🎨 Photo", white: "🎨 White" };
+    btnColor.addEventListener("click", (e) => {
+      e.stopPropagation();
+      colorMode = modes[(modes.indexOf(colorMode) + 1) % modes.length];
+      btnColor.textContent = modeLabels[colorMode];
+    });
+
+    btnFS.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    });
+
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const url = URL.createObjectURL(file);
+      loadImageAndStart(url, () => URL.revokeObjectURL(url));
+    });
+
+    function loadImageAndStart(src, onDone) {
+      loadingEl.classList.remove("done");
+      loadMsg.textContent = "Building HD Drone Swarm…";
+      const img = new Image();
+      if (src.startsWith("http://") || src.startsWith("https://")) {
+        img.crossOrigin = "anonymous";
+      }
+      img.onload = () => {
+        setTimeout(() => {
+          try {
+            initSwarmFromImage(img);
+            t = 0;
+            resetFireworks();
+            paused = false;
+            btnPlay.textContent = "⏸ Pause";
+            loadingEl.classList.add("done");
+            onDone?.();
+          } catch (err) {
+            if (src !== window.EMBEDDED_PORTRAIT && window.EMBEDDED_PORTRAIT) {
+              loadImageAndStart(window.EMBEDDED_PORTRAIT, onDone);
+            } else {
+              loadMsg.textContent = "Could not load photo. Tap 📷 Photo to pick one.";
+            }
+          }
+        }, 30);
+      };
+      img.onerror = () => {
+        if (src !== window.EMBEDDED_PORTRAIT && window.EMBEDDED_PORTRAIT) {
+          loadImageAndStart(window.EMBEDDED_PORTRAIT, onDone);
+        } else {
+          loadMsg.textContent = "Could not load photo. Tap 📷 Photo to pick one.";
+        }
+      };
+      img.src = src;
+    }
+
+    window.addEventListener("resize", resize);
+    resize();
+    const initialPhoto = (window.location.protocol === "file:" && window.EMBEDDED_PORTRAIT)
+      ? window.EMBEDDED_PORTRAIT
+      : DEFAULT_PHOTO;
+    loadImageAndStart(initialPhoto);
+    requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>
+

@@ -1,0 +1,4 @@
+.DS_Store
+screenshot_*.png
+__pycache__/
+*.pyc
