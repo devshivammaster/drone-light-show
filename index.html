@@ -92,9 +92,12 @@
     <p id="loadMsg">Preparing HD Drone Swarm…</p>
   </div>
 
+  <audio id="bgAudio" src="./bg_music.mp3" loop preload="auto"></audio>
+
   <div class="hud" id="hud">
     <button class="btn primary" id="btnPlay" title="Play / Pause">⏸ Pause</button>
     <button class="btn" id="btnRestart" title="Restart">↺ Restart</button>
+    <button class="btn" id="btnMusic" title="Music On/Off">🔊 Music</button>
     <button class="btn" id="btnColor" title="Cycle Color">🎨 Warm</button>
     <label class="btn" title="Use Your Own Photo">
       📷 Photo
@@ -1023,9 +1026,27 @@
     const hud = document.getElementById("hud");
     const btnPlay = document.getElementById("btnPlay");
     const btnRestart = document.getElementById("btnRestart");
+    const btnMusic = document.getElementById("btnMusic");
     const btnColor = document.getElementById("btnColor");
     const btnFS = document.getElementById("btnFS");
     const fileInput = document.getElementById("fileInput");
+    const bgAudio = document.getElementById("bgAudio");
+    let musicMuted = false;
+
+    function tryPlayAudio() {
+      if (musicMuted || paused) return;
+      bgAudio.play().then(() => {
+        btnMusic.textContent = "🔊 Music";
+      }).catch(() => {
+        btnMusic.textContent = "🔇 Tap for Music";
+      });
+    }
+
+    function unlockAudioOnce() {
+      if (!musicMuted && !paused && bgAudio.paused) {
+        tryPlayAudio();
+      }
+    }
 
     let hudTimer = null;
     function showHud() {
@@ -1033,7 +1054,7 @@
       clearTimeout(hudTimer);
       hudTimer = setTimeout(() => hud.classList.add("hidden"), 3500);
     }
-    window.addEventListener("pointerdown", showHud);
+    window.addEventListener("pointerdown", () => { showHud(); unlockAudioOnce(); });
     window.addEventListener("pointermove", showHud);
     showHud();
 
@@ -1041,6 +1062,11 @@
       e.stopPropagation();
       paused = !paused;
       btnPlay.textContent = paused ? "▶ Play" : "⏸ Pause";
+      if (paused) {
+        bgAudio.pause();
+      } else {
+        tryPlayAudio();
+      }
     });
 
     btnRestart.addEventListener("click", (e) => {
@@ -1049,6 +1075,23 @@
       resetFireworks();
       paused = false;
       btnPlay.textContent = "⏸ Pause";
+      bgAudio.currentTime = 0;
+      tryPlayAudio();
+    });
+
+    btnMusic.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (bgAudio.paused && !musicMuted) {
+        tryPlayAudio();
+        return;
+      }
+      musicMuted = !musicMuted;
+      if (musicMuted) {
+        bgAudio.pause();
+        btnMusic.textContent = "🔇 Muted";
+      } else {
+        tryPlayAudio();
+      }
     });
 
     const modes = ["warm", "photo", "white"];
@@ -1078,6 +1121,7 @@
     function loadImageAndStart(src, onDone) {
       loadingEl.classList.remove("done");
       loadMsg.textContent = "Building HD Drone Swarm…";
+      tryPlayAudio();
       const img = new Image();
       if (src.startsWith("http://") || src.startsWith("https://")) {
         img.crossOrigin = "anonymous";
@@ -1091,6 +1135,7 @@
             paused = false;
             btnPlay.textContent = "⏸ Pause";
             loadingEl.classList.add("done");
+            tryPlayAudio();
             onDone?.();
           } catch (err) {
             if (src !== window.EMBEDDED_PORTRAIT && window.EMBEDDED_PORTRAIT) {
